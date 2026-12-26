@@ -1,63 +1,29 @@
 import logging
-import numpy as np
-from .validate import validate_data
+
+from sqlalchemy import inspect, text
 
 from .extract import ROOT, extract_data
 from .transform import transform_data
+from .validate import validate_data
+from .db import get_engine
+
 
 PROCESSED_PATH = ROOT / "data" / "processed"
 
-
-def validate_basic(raw, tables):
-    orders = tables["order_fact"]
-    items = tables["item_fact"]
-    geo = tables["geolocation_lookup"]
-
-    assert len(orders) == len(raw["orders"])
-    assert orders["order_id"].notna().all()
-    assert orders["order_id"].is_unique
-
-    assert len(items) == len(raw["order_items"])
-
-    assert not items.duplicated(
-        subset=["order_id", "order_item_id"]
-    ).any()
-
-    assert items["order_status"].notna().all()
-
-    assert len(geo) == raw["geolocation"][
-        "geolocation_zip_code_prefix"
-    ].nunique()
-
-    assert geo["geolocation_zip_code_prefix"].is_unique
-
-    assert orders["item_count"].sum() == len(raw["order_items"])
-    assert orders["payment_count"].sum() == len(raw["order_payments"])
-    assert orders["review_count"].sum() == len(raw["order_reviews"])
-
-    source_price = raw["order_items"]["price"].where(
-        raw["order_items"]["price"].ge(0)
-    ).sum()
-
-    comparisons = [
-        (source_price, orders["merchandise_value"].sum()),
-        (source_price, items["usable_item_price"].sum()),
-        (
-            raw["order_items"]["freight_value"].sum(),
-            orders["total_freight"].sum()
-        ),
-        (
-            raw["order_payments"]["payment_value"].sum(),
-            orders["total_payment"].sum()
-        )
-    ]
-
-    for source, result in comparisons:
-        assert np.isclose(
-            source, result, atol=0.01, rtol=0
-        )
-
-    logging.info("Basic validation passed")
+LOAD_ORDER = [
+    "customers",
+    "sellers",
+    "translation",
+    "geolocation",
+    "geolocation_lookup",
+    "products",
+    "orders",
+    "order_items",
+    "order_payments",
+    "order_reviews",
+    "order_fact",
+    "item_fact",
+]
 
 
 def save_processed_data(tables):
@@ -72,10 +38,12 @@ def save_processed_data(tables):
 
 
 def load_postgres_table(df, table_name, connection):
-    from sqlalchemy import inspect
-
-    if not inspect(connection).has_table(table_name, schema="public"):
-        raise ValueError(f"Destination table does not exist: {table_name}")
+    if not inspect(connection).has_table(
+        table_name, schema="public"
+    ):
+        raise ValueError(
+            f"Destination table does not exist: {table_name}"
+        )
 
     df.to_sql(
         name=table_name,
@@ -83,14 +51,70 @@ def load_postgres_table(df, table_name, connection):
         schema="public",
         if_exists="append",
         index=False,
-        chunksize=1000
+        chunksize=1000,
     )
+
+
+def load_database(tables):
+    engine = get_engine()
+
+    try:
+        with engine.begin() as conn:
+
+            database = conn.execute(
+                text("SELECT current_database()")
+            ).scalar_one()
+
+            if database != "ecommerce_analytics":
+                raise ValueError(
+                    f"Unexpected database: {database}"
+                )
+
+            if set(tables) != set(LOAD_ORDER):
+                raise ValueError("Unexpected dataset structure")
+
+            table_list = ", ".join(
+                f"public.{name}" for name in LOAD_ORDER
+            )
+
+            conn.execute(
+                text(f"TRUNCATE TABLE {table_list}")
+            )
+
+            logging.info("Existing database records cleared")
+
+            for name in LOAD_ORDER:
+                df = tables[name]
+
+                load_postgres_table(df, name, conn)
+
+                actual = conn.execute(
+                    text(f"SELECT COUNT(*) FROM public.{name}")
+                ).scalar_one()
+
+                expected = len(df)
+
+                if actual != expected:
+                    raise ValueError(
+                        f"{name}: expected {expected}, found {actual}"
+                    )
+
+                logging.info(
+                    "Loaded and verified %s: %s rows",
+                    name,
+                    actual,
+                )
+
+        logging.info("Database transaction committed")
+
+    finally:
+        engine.dispose()
 
 
 def main():
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s"
+        format="%(asctime)s | %(levelname)s | %(message)s",
     )
 
     try:
@@ -99,6 +123,7 @@ def main():
 
         validate_data(raw, tables)
         save_processed_data(tables)
+        load_database(tables)
 
         logging.info("ETL pipeline completed successfully")
 
