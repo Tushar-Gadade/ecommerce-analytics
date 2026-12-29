@@ -65,7 +65,7 @@ def load_database(tables):
                 text("SELECT current_database()")
             ).scalar_one()
 
-            if database != "ecommerce_analytics":
+            if database not in {"ecommerce_analytics", "ecommerce_analytics_repro"}:
                 raise ValueError(
                     f"Unexpected database: {database}"
                 )
